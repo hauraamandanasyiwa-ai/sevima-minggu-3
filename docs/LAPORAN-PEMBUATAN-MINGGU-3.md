@@ -51,3 +51,177 @@ pip install -r requirements.txt && alembic upgrade head && python seed.py && uvi
 | [`2ae582c`](https://github.com/hauraamandanasyiwa-ai/sevima-minggu-3/commit/2ae582c) | 2026-11-20 | docs(prompts): tambahkan 6 iterasi prompt Minggu 2, before-after, dan refleksi OPAR |
 | [`ce57aa9`](https://github.com/hauraamandanasyiwa-ai/sevima-minggu-3/commit/ce57aa9) | 2026-11-20 | refactor(diagram): sinkronkan Class Diagram dengan SOLID lengkap, Observer, DIP, ISP, dan Service Layer [AI-assisted] |
 | [`3c91128`](https://github.com/hauraamandanasyiwa-ai/sevima-minggu-3/commit/3c91128) | 2026-11-20 | feat(diagram): tambahkan Sequence Diagram PMB dan Validasi KRS lengkap dengan alternate flow [AI-assisted] |
+
+## 6. Lampiran Cuplikan Kode Utama (Minggu 3)
+
+### `app/models/calon_mahasiswa.py` ([Lihat kode lengkap di GitHub (67 baris)](https://github.com/hauraamandanasyiwa-ai/sevima-minggu-3/blob/main/app/models/calon_mahasiswa.py))
+
+````python
+from datetime import date, datetime
+from enum import Enum
+from typing import TYPE_CHECKING
+
+from sqlalchemy import Date, DateTime, Enum as SAEnum, ForeignKey, String, Text, func
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.models.base import Base
+
+if TYPE_CHECKING:
+    from app.models.jalur_masuk import JalurMasuk
+    from app.models.program_studi import ProgramStudi
+
+
+class StatusPMB(str, Enum):
+    PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+
+
+status_enum = SAEnum(
+    StatusPMB,
+    name="status_pmb_enum",
+    values_callable=lambda enum_cls: [member.value for member in enum_cls],
+    native_enum=False,
+    create_constraint=True,
+)
+
+
+class CalonMahasiswa(Base):
+    __tablename__ = "calon_mahasiswa"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    nama_lengkap: Mapped[str] = mapped_column(String(150), nullable=False)
+    email: Mapped[str] = mapped_column(String(150), unique=True, index=True, nullable=False)
+    phone: Mapped[str] = mapped_column(String(15), nullable=False)
+    tanggal_lahir: Mapped[date] = mapped_column(Date, nullable=False)
+    alamat: Mapped[str] = mapped_column(Text, nullable=False)
+
+    program_studi_id: Mapped[int] = mapped_column(
+        ForeignKey("program_studi.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    jalur_masuk_id: Mapped[int] = mapped_column(
+        ForeignKey("jalur_masuk.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+
+    status: Mapped[StatusPMB] = mapped_column(
+        status_enum,
+        default=StatusPMB.PENDING,
+        server_default=StatusPMB.PENDING.value,
+        nullable=False,
+    )
+    nim: Mapped[str | None] = mapped_column(String(20), unique=True, nullable=True)
+# ... (dipotong untuk ringkasan laporan; total 67 baris — lihat lengkap di GitHub)
+````
+### `app/services/pmb_service.py` ([Lihat kode lengkap di GitHub (68 baris)](https://github.com/hauraamandanasyiwa-ai/sevima-minggu-3/blob/main/app/services/pmb_service.py))
+
+````python
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.models.calon_mahasiswa import CalonMahasiswa, StatusPMB
+from app.models.jalur_masuk import JalurMasuk
+from app.models.program_studi import ProgramStudi
+from app.schemas.pmb import RegisterRequest
+
+
+class EmailAlreadyRegisteredError(Exception):
+    """Dilempar ketika email pendaftar sudah terdaftar di sistem."""
+
+
+class InvalidReferenceError(Exception):
+    """Dilempar ketika program studi atau jalur masuk tidak ditemukan."""
+
+
+class PMBService:
+    """Lapisan aturan bisnis modul Penerimaan Mahasiswa Baru (PMB)."""
+
+    @staticmethod
+    def register(db: Session, data: RegisterRequest) -> CalonMahasiswa:
+        normalized_email = str(data.email).strip().lower()
+
+        # 1. Cek apakah email sudah pernah terdaftar
+        existing = db.scalar(
+            select(CalonMahasiswa).where(CalonMahasiswa.email == normalized_email)
+        )
+        if existing is not None:
+            raise EmailAlreadyRegisteredError("Email sudah terdaftar")
+
+        # 2. Pastikan program studi dan jalur masuk benar-benar ada
+        prodi = db.get(ProgramStudi, data.program_studi_id)
+        if prodi is None:
+            raise InvalidReferenceError("Program studi tidak ditemukan")
+
+        jalur = db.get(JalurMasuk, data.jalur_masuk_id)
+        if jalur is None:
+            raise InvalidReferenceError("Jalur masuk tidak ditemukan")
+
+        # 3. Buat objek CalonMahasiswa (objek -> baris tabel) dengan status default pending
+        calon = CalonMahasiswa(
+            nama_lengkap=data.nama_lengkap.strip(),
+            email=normalized_email,
+            phone=data.phone.strip(),
+            tanggal_lahir=data.tanggal_lahir,
+            alamat=data.alamat.strip(),
+            program_studi_id=data.program_studi_id,
+            jalur_masuk_id=data.jalur_masuk_id,
+            status=StatusPMB.PENDING,
+        )
+
+        db.add(calon)
+        try:
+            db.commit()
+        except IntegrityError as exc:
+            db.rollback()
+            # Antisipasi race condition jika dua request dengan email sama masuk bersamaan
+            still_exists = db.scalar(
+# ... (dipotong untuk ringkasan laporan; total 68 baris — lihat lengkap di GitHub)
+````
+### `app/routers/pmb.py` ([Lihat kode lengkap di GitHub (42 baris)](https://github.com/hauraamandanasyiwa-ai/sevima-minggu-3/blob/main/app/routers/pmb.py))
+
+````python
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.orm import Session
+
+from app.database import get_db
+from app.schemas.pmb import PendaftarOut, RegisterRequest
+from app.services.pmb_service import (
+    EmailAlreadyRegisteredError,
+    InvalidReferenceError,
+    PMBService,
+)
+
+router = APIRouter(prefix="/api/pmb", tags=["PMB"])
+
+
+@router.post(
+    "/register",
+    response_model=PendaftarOut,
+    status_code=status.HTTP_201_CREATED,
+    summary="Mendaftarkan calon mahasiswa baru",
+    responses={
+        400: {"description": "Format input atau referensi (prodi/jalur masuk) tidak valid"},
+        409: {"description": "Email sudah terdaftar"},
+    },
+)
+def register_calon_mahasiswa(
+    payload: RegisterRequest,
+    db: Session = Depends(get_db),
+) -> PendaftarOut:
+    try:
+        calon = PMBService.register(db=db, data=payload)
+    except EmailAlreadyRegisteredError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except InvalidReferenceError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    return PendaftarOut.model_validate(calon)
+````
